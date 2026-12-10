@@ -39,6 +39,13 @@ module tb;
 
     reg [8*256-1:0] prog;
     initial begin
+        if (!$test$plusargs("novcd")) begin
+            $dumpfile("build/sim.vcd");
+            $dumpvars(1, tb);
+            $dumpvars(1, soc);
+            $dumpvars(1, soc.cpu);
+            $dumpvars(1, soc.npu);
+        end
         if (!$value$plusargs("prog=%s", prog)) prog = "sw/hedwig.hex";
         $readmemh(prog, soc.ram.mem);
         repeat (4) @(posedge clk);
