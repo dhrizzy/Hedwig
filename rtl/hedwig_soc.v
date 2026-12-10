@@ -1,0 +1,90 @@
+`timescale 1ns / 1ps
+`default_nettype none
+
+// Hedwig: the BZBZ RV32IM CPU and the Clanker matrix engine on one bus.
+//
+// Memory map
+//   0x0000_0000 - 0x0000_7FFF   RAM, 32 KiB (program + data)
+//   0x8000_0000                 LEDs
+//   0x8000_0004                 UART: write = send byte, read bit 0 = busy
+//   0x8000_0008                 cycle counter (low 32 bits)
+//   0x9000_0000 - 0x9000_FFFF   Clanker registers and operand/result windows
+//
+// Every slave answers a read one cycle after the request, which is the only bus rule the
+// core needs, so there is no handshake and no wait state anywhere.
+module hedwig_soc #(
+    parameter CLK_HZ  = 25_000_000,
+    parameter BAUD    = 115_200,
+    parameter PROGRAM = "sw/hedwig.hex"
+) (
+    input  wire       clk,
+    input  wire       rst,
+    output wire [7:0] led,
+    output wire       uart_tx,
+    output wire       halted,
+    output wire       trap
+);
+    wire [31:0] imem_addr, imem_rdata, dmem_addr, dmem_wdata, dmem_rdata;
+    wire [3:0]  dmem_wstrb;
+    wire        dmem_re;
+    wire [63:0] cycles, instret;
+
+    bzbz_core cpu (
+        .clk(clk), .rst(rst),
+        .imem_addr(imem_addr), .imem_rdata(imem_rdata),
+        .dmem_addr(dmem_addr), .dmem_wdata(dmem_wdata), .dmem_wstrb(dmem_wstrb),
+        .dmem_re(dmem_re), .dmem_rdata(dmem_rdata),
+        .halted(halted), .trap(trap), .cycles(cycles), .instret(instret)
+    );
+
+    // ---------------------------------------------------------------- address decode
+    wire sel_ram = dmem_addr[31:28] == 4'h0;
+    wire sel_io  = dmem_addr[31:28] == 4'h8;
+    wire sel_npu = dmem_addr[31:28] == 4'h9;
+
+    reg [1:0] rsel;      // which slave answers the read in the next cycle
+    always @(posedge clk) rsel <= sel_npu ? 2'd2 : sel_io ? 2'd1 : 2'd0;
+
+    // ---------------------------------------------------------------- RAM
+    wire [31:0] ram_rdata;
+    bzbz_ram #(.WORDS(8192), .INIT(PROGRAM)) ram (
+        .clk(clk), .i_addr(imem_addr), .i_rdata(imem_rdata),
+        .d_addr(dmem_addr), .d_wdata(dmem_wdata), .d_wstrb(sel_ram ? dmem_wstrb : 4'd0),
+        .d_rdata(ram_rdata)
+    );
+
+    // ---------------------------------------------------------------- LEDs, UART, counter
+    reg  [7:0]  led_q;
+    reg  [31:0] io_rdata;
+    wire        uart_busy;
+    wire        io_wr = sel_io && dmem_wstrb[0];
+
+    always @(posedge clk) begin
+        if (rst) led_q <= 8'd0;
+        else if (io_wr && dmem_addr[3:2] == 2'd0) led_q <= dmem_wdata[7:0];
+        case (dmem_addr[3:2])
+            2'd0:    io_rdata <= {24'd0, led_q};
+            2'd1:    io_rdata <= {31'd0, uart_busy};
+            default: io_rdata <= cycles[31:0];
+        endcase
+    end
+
+    bzbz_uart_tx #(.CLK_HZ(CLK_HZ), .BAUD(BAUD)) uart (
+        .clk(clk), .rst(rst), .send(io_wr && dmem_addr[3:2] == 2'd1), .data(dmem_wdata[7:0]),
+        .busy(uart_busy), .tx(uart_tx)
+    );
+
+    // ---------------------------------------------------------------- Clanker
+    wire [31:0] npu_rdata;
+    wire        npu_done;
+
+    clanker #(.N(8), .KMAX(256)) npu (
+        .clk(clk), .rst(rst), .sel(sel_npu), .addr(dmem_addr[15:0]), .wdata(dmem_wdata),
+        .wstrb(sel_npu ? dmem_wstrb : 4'd0), .rdata(npu_rdata), .done(npu_done)
+    );
+
+    assign dmem_rdata = (rsel == 2'd2) ? npu_rdata : (rsel == 2'd1) ? io_rdata : ram_rdata;
+    assign led = trap ? 8'hff : led_q;
+endmodule
+
+`default_nettype wire
