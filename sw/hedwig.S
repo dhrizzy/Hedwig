@@ -14,6 +14,7 @@
         .equ ABUF,    0x4000          # A, row-major:    A[i][k] at ABUF + i*K + k
         .equ BBUF,    0x4200          # B, column-major: B[k][j] at BBUF + j*K + k
         .equ CBUF,    0x4400          # CPU result:      C[i][j] at CBUF + 4*(i*N + j)
+        .equ NBUF,    0x4600          # Clanker result, copied back to RAM, same layout
 
 start:  li    sp, 0x7ff0
         la    a0, banner
@@ -35,6 +36,8 @@ fill:   mul   t0, t0, t5
 
 # ------------------------------------------------------------------ load Clanker
         li    s0, NPU
+        li    s4, CYCLES
+        lw    s5, 0(s4)               # end-to-end start: before the operand copy
         li    a0, ABUF
         li    a1, 0x1000              # A window
         call  load_operand
@@ -45,8 +48,7 @@ fill:   mul   t0, t0, t5
         sw    t0, 8(s0)               # K
         sw    zero, 12(s0)            # SHIFT
 
-        li    s4, CYCLES
-        lw    s1, 0(s4)               # start time
+        lw    s1, 0(s4)               # compute start
         li    t0, 1
         sw    t0, 0(s0)               # go
 npu_wait:
@@ -54,7 +56,19 @@ npu_wait:
         andi  t0, t0, 2
         beqz  t0, npu_wait
         lw    t0, 0(s4)
-        sub   s1, t0, s1              # s1 = Clanker cycles, as seen by the CPU
+        sub   s1, t0, s1              # s1 = Clanker compute cycles, START to DONE
+        li    t1, 0x3000
+        add   t1, s0, t1              # C window
+        li    t2, NBUF
+        li    t3, N*N
+copy_c: lw    a0, 0(t1)
+        sw    a0, 0(t2)
+        addi  t1, t1, 4
+        addi  t2, t2, 4
+        addi  t3, t3, -1
+        bnez  t3, copy_c
+        lw    t0, 0(s4)
+        sub   s5, t0, s5              # s5 = Clanker end to end: copy in, compute, copy out
 
 # ------------------------------------------------------------------ same thing on the CPU
         lw    s2, 0(s4)
@@ -94,8 +108,7 @@ cpu_k:  add   a4, a1, t2
 # ------------------------------------------------------------------ compare
         li    s3, 0                   # mismatches
         li    t0, 0
-        li    t1, 0x3000
-        add   t1, s0, t1              # Clanker C window
+        li    t1, NBUF
         li    t2, CBUF
 cmp:    lw    a0, 0(t1)
         lw    a1, 0(t2)
@@ -108,7 +121,11 @@ cmp_ok: addi  t1, t1, 4
         blt   t0, a2, cmp
 
 # ------------------------------------------------------------------ report
-        la    a0, msg_npu
+        la    a0, msg_e2e
+        call  puts
+        mv    a0, s5
+        call  print_uint
+        la    a0, msg_compute
         call  puts
         mv    a0, s1
         call  print_uint
@@ -118,9 +135,13 @@ cmp_ok: addi  t1, t1, 4
         call  print_uint
         la    a0, msg_speedup
         call  puts
+        divu  a0, s2, s5
+        call  print_uint
+        la    a0, msg_x_e2e
+        call  puts
         divu  a0, s2, s1
         call  print_uint
-        la    a0, msg_x
+        la    a0, msg_x_compute
         call  puts
         bnez  s3, failed
         la    a0, msg_pass
@@ -202,10 +223,12 @@ pu_out: addi  t2, t2, -1
         ret
 
 banner:      .string "\r\nHedwig SoC: BZBZ RV32IM + Clanker 8x8 NPU\r\n8x64 * 64x8 int8 matrix multiply\r\n"
-msg_npu:     .string "  Clanker : "
-msg_cpu:     .string " cycles\r\n  CPU     : "
-msg_speedup: .string " cycles\r\n  speed-up: "
-msg_x:       .string "x\r\n"
+msg_e2e:     .string "  Clanker end to end : "
+msg_compute: .string " cycles\r\n  Clanker compute    : "
+msg_cpu:     .string " cycles\r\n  CPU                : "
+msg_speedup: .string " cycles\r\n  speed-up           : "
+msg_x_e2e:   .string "x end to end, "
+msg_x_compute: .string "x compute only\r\n"
 msg_pass:    .string "PASS: all 64 results match\r\n"
 msg_fail:    .string "FAIL: mismatches = "
 msg_nl:      .string "\r\n"
