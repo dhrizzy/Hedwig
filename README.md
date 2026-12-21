@@ -5,19 +5,22 @@ Hedwig is a small RISC-V system-on-chip with a matrix accelerator attached. The
 [Clanker](https://github.com/dhrizzy/Clanker) engine (8x8 int8 systolic array) share one
 memory-mapped bus with RAM, the LEDs and a UART. It all fits on a ULX3S 85F.
 
-The demo firmware multiplies an 8x64 int8 matrix by a 64x8 one twice: once on Clanker and once
-on the CPU. Then it checks that all 64 results agree and prints how long each one took:
+The demo firmware multiplies an 8x64 int8 matrix by a 64x8 one on Clanker and again on the CPU,
+checks that all 64 results agree, and prints the cycle counts:
 
 ```
 Hedwig SoC: BZBZ RV32IM + Clanker 8x8 NPU
 8x64 * 64x8 int8 matrix multiply
-  Clanker : 103 cycles
-  CPU     : 46552 cycles
-  speed-up: 451x
+  Clanker end to end : 4118 cycles
+  Clanker compute    : 103 cycles
+  CPU                : 46552 cycles
+  speed-up           : 11x end to end, 451x compute only
 PASS: all 64 results match
 ```
 
-That's the actual output. The testbench decodes it straight off the UART pin.
+The testbench decodes that straight off the UART pin. The two Clanker numbers differ because
+97% of the end-to-end time is the CPU copying A and B into Clanker's operand banks, one store
+per four bytes, and reading the 64 results back. The array itself finishes in 103 cycles.
 
 ## Memory map
 
