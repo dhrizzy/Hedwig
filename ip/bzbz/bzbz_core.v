@@ -2,16 +2,17 @@
 `default_nettype none
 `include "bzbz_defs.vh"
 
-// BZBZ: in-order, 5-stage RV32IM pipeline  (IF -> ID -> EX -> MEM -> WB)
+// BZBZ: in-order, 6-stage RV32IM pipeline  (IF -> ID -> EX -> MEM1 -> MEM2 -> WB)
 //
-//  * full forwarding from MEM and WB into EX; a load followed by a use costs one bubble
+//  * full forwarding from MEM1, MEM2 and WB into EX; a load followed by a use costs two bubbles
+//  * MEM2 only registers the RAM output: load alignment happens in WB, off the RAM's clock-to-out
 //  * branches and jumps resolve in EX (predict not-taken, 2-cycle penalty when taken)
 //  * multiply is single cycle, divide stalls EX for 32 cycles
 //  * ecall / ebreak / illegal instructions stop the core precisely: nothing younger commits
 //
 // Both buses have a fixed one-cycle read latency (synchronous block RAM):
 //   imem: address in cycle t, instruction in t+1
-//   dmem: request in MEM, read data back in WB
+//   dmem: request in MEM1, read data back in MEM2
 module bzbz_core #(
     parameter [31:0] RESET_PC = 32'h0000_0000
 ) (
@@ -34,7 +35,7 @@ module bzbz_core #(
 );
     // ---------------------------------------------------------------- hazard wiring
     wire stall_ex;        // divider busy: freeze IF/ID/EX
-    wire stall_id;        // load-use: freeze IF/ID, bubble into EX
+    wire stall_id;        // load-use: freeze IF/ID, bubble into EX (twice per load)
     wire flush;           // taken branch / jump / stop in EX: squash IF and ID
     wire [31:0] redirect_pc;
     reg  stopping;        // ecall or trap is on its way to WB; fetch nothing new
@@ -104,9 +105,19 @@ module bzbz_core #(
     reg         halt_e, illegal_e;
     reg  [11:0] csr_e;
 
-    // a load in EX whose result the instruction in ID needs right away
-    assign stall_id = valid_d && valid_e && mem_re_e && rd_e != 5'd0 &&
+    // EX/MEM1 registers, declared here because the load-use check below reads them
+    reg         valid_m, reg_we_m, mem_re_m, mem_we_m, halt_m, illegal_m;
+    reg  [31:0] result_m, store_m;
+    reg  [4:0]  rd_m;
+    reg  [2:0]  funct3_m;
+
+    // a load in EX or MEM1 whose result the instruction in ID needs: load data can only be
+    // forwarded from WB, so the consumer waits until the load is two stages ahead of EX
+    wire load_hit_e = valid_e && mem_re_e && rd_e != 5'd0 &&
                       ((uses_rs1_d && rs1_d == rd_e) || (uses_rs2_d && rs2_d == rd_e));
+    wire load_hit_m = valid_m && mem_re_m && rd_m != 5'd0 &&
+                      ((uses_rs1_d && rs1_d == rd_m) || (uses_rs2_d && rs2_d == rd_m));
+    assign stall_id = valid_d && (load_hit_e || load_hit_m);
 
     always @(posedge clk) begin
         if (rst) begin
@@ -139,20 +150,22 @@ module bzbz_core #(
     end
 
     // ================================================================= EX
-    reg         valid_m, reg_we_m, mem_re_m, mem_we_m, halt_m, illegal_m;
-    reg  [31:0] result_m, store_m;
-    reg  [4:0]  rd_m;
-    reg  [2:0]  funct3_m;
 
-    // forwarding: newest value wins (MEM before WB); a load in MEM never needs this path,
-    // the load-use stall guarantees the consumer is a cycle further behind
-    wire fwd_a_m = valid_m && reg_we_m && rd_m != 5'd0 && rd_m == rs1_e;
-    wire fwd_b_m = valid_m && reg_we_m && rd_m != 5'd0 && rd_m == rs2_e;
-    wire fwd_a_w = wb_we && rd_w != 5'd0 && rd_w == rs1_e;
-    wire fwd_b_w = wb_we && rd_w != 5'd0 && rd_w == rs2_e;
+    // forwarding: newest value wins (MEM1, then MEM2, then WB). A load in MEM1 or MEM2 has no
+    // value yet; the load-use stall guarantees no consumer is in EX while it is there.
+    reg         valid_m2, reg_we_m2;
+    reg  [31:0] result_m2;
+    reg  [4:0]  rd_m2;
 
-    wire [31:0] rs1_e_val = fwd_a_m ? result_m : fwd_a_w ? wb_data : rs1_val_e;
-    wire [31:0] rs2_e_val = fwd_b_m ? result_m : fwd_b_w ? wb_data : rs2_val_e;
+    wire fwd_a_m  = valid_m && reg_we_m && rd_m != 5'd0 && rd_m == rs1_e;
+    wire fwd_b_m  = valid_m && reg_we_m && rd_m != 5'd0 && rd_m == rs2_e;
+    wire fwd_a_m2 = valid_m2 && reg_we_m2 && rd_m2 != 5'd0 && rd_m2 == rs1_e;
+    wire fwd_b_m2 = valid_m2 && reg_we_m2 && rd_m2 != 5'd0 && rd_m2 == rs2_e;
+    wire fwd_a_w  = wb_we && rd_w != 5'd0 && rd_w == rs1_e;
+    wire fwd_b_w  = wb_we && rd_w != 5'd0 && rd_w == rs2_e;
+
+    wire [31:0] rs1_e_val = fwd_a_m ? result_m : fwd_a_m2 ? result_m2 : fwd_a_w ? wb_data : rs1_val_e;
+    wire [31:0] rs2_e_val = fwd_b_m ? result_m : fwd_b_m2 ? result_m2 : fwd_b_w ? wb_data : rs2_val_e;
 
     wire [31:0] alu_a = (a_sel_e == `A_PC) ? pc_e : (a_sel_e == `A_ZERO) ? 32'd0 : rs1_e_val;
     wire [31:0] alu_b = b_imm_e ? imm_e : rs2_e_val;
@@ -225,7 +238,7 @@ module bzbz_core #(
             stopping <= 1'b1;
     end
 
-    // ================================================================= MEM
+    // ================================================================= MEM1
     wire [1:0] byte_off = result_m[1:0];
     reg  [3:0] strb;
     always @(*) begin
@@ -241,9 +254,30 @@ module bzbz_core #(
     assign dmem_wstrb = (valid_m && mem_we_m) ? strb : 4'b0000;
     assign dmem_re    = valid_m && mem_re_m;
 
-    // ================================================================= MEM/WB
+    // ================================================================= MEM1/MEM2
+    reg         mem_re_m2, halt_m2, illegal_m2;
+    reg  [2:0]  funct3_m2;
+    reg  [1:0]  off_m2;
+
+    always @(posedge clk) begin
+        if (rst) begin
+            valid_m2 <= 1'b0;
+        end else begin
+            valid_m2   <= valid_m;
+            result_m2  <= result_m;
+            rd_m2      <= rd_m;
+            funct3_m2  <= funct3_m;
+            off_m2     <= byte_off;
+            reg_we_m2  <= reg_we_m;
+            mem_re_m2  <= mem_re_m;
+            halt_m2    <= halt_m;
+            illegal_m2 <= illegal_m;
+        end
+    end
+
+    // ================================================================= MEM2/WB
     reg         valid_w, reg_we_w, mem_re_w, halt_w, illegal_w;
-    reg  [31:0] result_w;
+    reg  [31:0] result_w, rdata_w;
     reg  [4:0]  rd_w_q;
     reg  [2:0]  funct3_w;
     reg  [1:0]  off_w;
@@ -252,20 +286,21 @@ module bzbz_core #(
         if (rst) begin
             valid_w <= 1'b0;
         end else begin
-            valid_w   <= valid_m;
-            result_w  <= result_m;
-            rd_w_q    <= rd_m;
-            funct3_w  <= funct3_m;
-            off_w     <= byte_off;
-            reg_we_w  <= reg_we_m;
-            mem_re_w  <= mem_re_m;
-            halt_w    <= halt_m;
-            illegal_w <= illegal_m;
+            valid_w   <= valid_m2;
+            result_w  <= result_m2;
+            rdata_w   <= dmem_rdata;    // raw RAM word: nothing but a register after the RAM
+            rd_w_q    <= rd_m2;
+            funct3_w  <= funct3_m2;
+            off_w     <= off_m2;
+            reg_we_w  <= reg_we_m2;
+            mem_re_w  <= mem_re_m2;
+            halt_w    <= halt_m2;
+            illegal_w <= illegal_m2;
         end
     end
 
     // ================================================================= WB
-    wire [31:0] shifted_load = dmem_rdata >> {off_w, 3'b000};
+    wire [31:0] shifted_load = rdata_w >> {off_w, 3'b000};
     reg  [31:0] load_val;
     always @(*) begin
         case (funct3_w)
@@ -273,7 +308,7 @@ module bzbz_core #(
             3'b001:  load_val = {{16{shifted_load[15]}}, shifted_load[15:0]};   // LH
             3'b100:  load_val = {24'd0, shifted_load[7:0]};                     // LBU
             3'b101:  load_val = {16'd0, shifted_load[15:0]};                    // LHU
-            default: load_val = dmem_rdata;                                     // LW
+            default: load_val = rdata_w;                                        // LW
         endcase
     end
 
