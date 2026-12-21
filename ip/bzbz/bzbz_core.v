@@ -8,7 +8,10 @@
 //  * MEM2 only registers the RAM output: load alignment happens in WB, off the RAM's clock-to-out
 //  * branches and jumps resolve in EX (predict not-taken, 2-cycle penalty when taken)
 //  * multiply is single cycle, divide stalls EX for 32 cycles
-//  * ecall / ebreak / illegal instructions stop the core precisely: nothing younger commits
+//  * machine-mode traps, taken precisely in EX: illegal instruction, ecall, ebreak, misaligned
+//    load / store / jump target, timer and external interrupts; Zicsr and mret
+//  * with mtvec = 0 (no handler installed) a trap stops the core instead: ecall / ebreak halt it,
+//    anything else halts it with trap = 1. The test programs end that way.
 //
 // Both buses have a fixed one-cycle read latency (synchronous block RAM):
 //   imem: address in cycle t, instruction in t+1
@@ -28,8 +31,11 @@ module bzbz_core #(
     output wire        dmem_re,
     input  wire [31:0] dmem_rdata,
 
+    input  wire        irq_timer,     // mtime >= mtimecmp; both irq inputs must be synchronous to clk
+    input  wire        irq_external,
+
     output reg         halted,
-    output reg         trap,          // stopped on an illegal instruction
+    output reg         trap,          // stopped on a trap with no handler installed
     output reg  [63:0] cycles,
     output reg  [63:0] instret
 );
@@ -74,13 +80,13 @@ module bzbz_core #(
     wire [3:0]  alu_op_d;
     wire [1:0]  a_sel_d, wb_sel_d;
     wire        b_imm_d, reg_we_d, mem_re_d, mem_we_d, branch_d, jal_d, jalr_d, muldiv_d;
-    wire        uses_rs1_d, uses_rs2_d, halt_d, illegal_d;
+    wire        uses_rs1_d, uses_rs2_d, halt_d, csr_d, mret_d, illegal_d;
 
     bzbz_decode decode (
         .instr(instr_d), .rd(rd_d), .rs1(rs1_d), .rs2(rs2_d), .funct3(funct3_d), .imm(imm_d),
         .alu_op(alu_op_d), .a_sel(a_sel_d), .b_imm(b_imm_d), .wb_sel(wb_sel_d), .reg_we(reg_we_d),
         .mem_re(mem_re_d), .mem_we(mem_we_d), .branch(branch_d), .jal(jal_d), .jalr(jalr_d),
-        .muldiv(muldiv_d), .uses_rs1(uses_rs1_d), .uses_rs2(uses_rs2_d), .halt(halt_d),
+        .muldiv(muldiv_d), .uses_rs1(uses_rs1_d), .uses_rs2(uses_rs2_d), .halt(halt_d), .csr(csr_d), .mret(mret_d),
         .illegal(illegal_d)
     );
 
@@ -102,8 +108,9 @@ module bzbz_core #(
     reg  [3:0]  alu_op_e;
     reg  [1:0]  a_sel_e, wb_sel_e;
     reg         b_imm_e, reg_we_e, mem_re_e, mem_we_e, branch_e, jal_e, jalr_e, muldiv_e;
-    reg         halt_e, illegal_e;
-    reg  [11:0] csr_e;
+    reg         halt_e, csr_op_e, mret_e, illegal_e;
+    reg  [31:0] instr_e;
+    wire [11:0] csr_e = instr_e[31:20];
 
     // EX/MEM1 registers, declared here because the load-use check below reads them
     reg         valid_m, reg_we_m, mem_re_m, mem_we_m, halt_m, illegal_m;
@@ -145,7 +152,9 @@ module bzbz_core #(
             muldiv_e  <= muldiv_d;
             halt_e    <= halt_d;
             illegal_e <= illegal_d;
-            csr_e     <= instr_d[31:20];
+            csr_op_e  <= csr_d;
+            mret_e    <= mret_d;
+            instr_e   <= instr_d;
         end
     end
 
@@ -194,20 +203,108 @@ module bzbz_core #(
         endcase
     end
 
-    wire stop_e    = valid_e && (halt_e || illegal_e);
-    wire jump_e    = valid_e && (jal_e || jalr_e || (branch_e && taken));
-    assign flush       = (jump_e || stop_e) && !stall_ex;
-    assign redirect_pc = jalr_e ? ((rs1_e_val + imm_e) & ~32'd1) : pc_e + imm_e;
+    wire jump_e   = valid_e && (jal_e || jalr_e || (branch_e && taken));
+    wire [31:0] jump_pc = jalr_e ? ((rs1_e_val + imm_e) & ~32'd1) : pc_e + imm_e;
+
+    // ---------------------------------------------------------------- machine-mode CSRs
+    reg         m_ie, m_pie, m_tie, m_eie;     // mstatus.MIE/MPIE, mie.MTIE/MEIE
+    reg  [31:2] m_tvec, m_epc;
+    reg  [31:0] m_scratch, m_cause, m_tval;
+    wire        handler = m_tvec != 30'd0;
 
     reg [31:0] csr_val;
     always @(*) begin
         case (csr_e)
+            12'h300:          csr_val = {19'd0, 2'b11, 3'd0, m_pie, 3'd0, m_ie, 3'd0};  // MPP = M
+            12'h301:          csr_val = 32'h4000_1100;                                  // misa: RV32IM
+            12'h304:          csr_val = {20'd0, m_eie, 3'd0, m_tie, 7'd0};
+            12'h305:          csr_val = {m_tvec, 2'b00};                                // direct mode
+            12'h340:          csr_val = m_scratch;
+            12'h341:          csr_val = {m_epc, 2'b00};
+            12'h342:          csr_val = m_cause;
+            12'h343:          csr_val = m_tval;
+            12'h344:          csr_val = {20'd0, irq_external, 3'd0, irq_timer, 7'd0};
             12'hC00, 12'hB00: csr_val = cycles[31:0];     // cycle / mcycle
             12'hC80, 12'hB80: csr_val = cycles[63:32];
             12'hC02, 12'hB02: csr_val = instret[31:0];    // instret / minstret
             12'hC82, 12'hB82: csr_val = instret[63:32];
-            default:          csr_val = 32'd0;
+            default:          csr_val = 32'd0;            // mhartid; unknown CSRs are illegal in decode
         endcase
+    end
+
+    wire [31:0] csr_src = funct3_e[2] ? {27'd0, rs1_e} : rs1_e_val;
+    wire        csr_we  = valid_e && csr_op_e && (funct3_e[1:0] == 2'b01 || rs1_e != 5'd0);
+    reg  [31:0] csr_new;
+    always @(*) begin
+        case (funct3_e[1:0])
+            2'b01:   csr_new = csr_src;
+            2'b10:   csr_new = csr_val | csr_src;
+            default: csr_new = csr_val & ~csr_src;
+        endcase
+    end
+
+    // ---------------------------------------------------------------- traps
+    wire half_e   = funct3_e[1:0] == 2'b01;
+    wire word_e   = funct3_e[1:0] == 2'b10;
+    wire misalign = (half_e && alu_y[0]) || (word_e && alu_y[1:0] != 2'b00);
+    wire bad_jump = jump_e && jump_pc[1];
+    wire ecall_e  = halt_e && !instr_e[20];
+    wire exc_e    = valid_e && (illegal_e || halt_e || ((mem_re_e || mem_we_e) && misalign) || bad_jump);
+    reg  [31:0] exc_cause, exc_tval;
+    always @(*) begin
+        if (illegal_e)    begin exc_cause = 32'd2;  exc_tval = instr_e; end
+        else if (ecall_e) begin exc_cause = 32'd11; exc_tval = 32'd0;   end
+        else if (halt_e)  begin exc_cause = 32'd3;  exc_tval = 32'd0;   end
+        else if (mem_re_e && misalign) begin exc_cause = 32'd4; exc_tval = alu_y; end
+        else if (mem_we_e && misalign) begin exc_cause = 32'd6; exc_tval = alu_y; end
+        else              begin exc_cause = 32'd0;  exc_tval = jump_pc; end
+    end
+
+    // Interrupts are taken on the instruction in EX, which then does not execute. Not while it
+    // is a multiply/divide: the divider has already started on it.
+    wire irq_ext  = m_eie && irq_external;
+    wire irq_tmr  = m_tie && irq_timer;
+    wire irq_e    = valid_e && handler && m_ie && (irq_ext || irq_tmr) && !muldiv_e;
+    wire trap_e   = (irq_e || (exc_e && handler)) && !stall_ex;
+    wire stop_e   = exc_e && !handler;
+    wire mret_go  = valid_e && mret_e && !trap_e;
+
+    assign flush       = (jump_e || stop_e || trap_e || mret_go) && !stall_ex;
+    assign redirect_pc = trap_e ? {m_tvec, 2'b00} : mret_go ? {m_epc, 2'b00} : jump_pc;
+
+    always @(posedge clk) begin
+        if (rst) begin
+            m_ie  <= 1'b0;
+            m_pie <= 1'b0;
+            m_tie <= 1'b0;
+            m_eie <= 1'b0;
+            m_tvec    <= 30'd0;
+            m_epc     <= 30'd0;
+            m_scratch <= 32'd0;
+            m_cause   <= 32'd0;
+            m_tval    <= 32'd0;
+        end else if (trap_e) begin
+            m_epc   <= pc_e[31:2];
+            m_cause <= irq_e ? (irq_ext ? 32'h8000_000B : 32'h8000_0007) : exc_cause;
+            m_tval  <= irq_e ? 32'd0 : exc_tval;
+            m_pie   <= m_ie;
+            m_ie    <= 1'b0;
+        end else if (mret_go && !stall_ex) begin
+            m_ie  <= m_pie;
+            m_pie <= 1'b1;
+        end else if (csr_we && !stall_ex) begin
+            case (csr_e)
+                12'h300: begin m_ie <= csr_new[3]; m_pie <= csr_new[7]; end
+                12'h304: begin m_tie <= csr_new[7]; m_eie <= csr_new[11]; end
+                12'h305: m_tvec    <= csr_new[31:2];
+                12'h340: m_scratch <= csr_new;
+                12'h341: m_epc     <= csr_new[31:2];
+                12'h342: m_cause   <= csr_new;
+                12'h343: m_tval    <= csr_new;
+                // shortcut: mcycle/minstret writes are ignored, upgrade when software needs to preset them
+                default: ;
+            endcase
+        end
     end
 
     wire [31:0] result_e = muldiv_e              ? muldiv_y :
@@ -218,16 +315,16 @@ module bzbz_core #(
         if (rst) begin
             valid_m <= 1'b0;
         end else begin
-            valid_m   <= valid_e && !stall_ex;
+            valid_m   <= valid_e && !stall_ex && !trap_e;
             result_m  <= result_e;
             store_m   <= rs2_e_val;
             rd_m      <= rd_e;
             funct3_m  <= funct3_e;
-            reg_we_m  <= reg_we_e;
-            mem_re_m  <= mem_re_e;
-            mem_we_m  <= mem_we_e;
-            halt_m    <= halt_e;
-            illegal_m <= illegal_e;
+            reg_we_m  <= reg_we_e && !exc_e;          // a stopping instruction has no effects
+            mem_re_m  <= mem_re_e && !exc_e;
+            mem_we_m  <= mem_we_e && !exc_e;
+            halt_m    <= halt_e;                     // only reaches WB when there is no handler
+            illegal_m <= exc_e && !halt_e;
         end
     end
 

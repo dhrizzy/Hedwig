@@ -26,6 +26,8 @@ module bzbz_decode (
     output reg         uses_rs1,
     output reg         uses_rs2,
     output reg         halt,        // ecall / ebreak
+    output reg         csr,         // Zicsr instruction
+    output reg         mret,
     output reg         illegal
 );
     wire [6:0] opcode = instr[6:0];
@@ -41,6 +43,16 @@ module bzbz_decode (
     wire [31:0] imm_b = {{19{instr[31]}}, instr[31], instr[7], instr[30:25], instr[11:8], 1'b0};
     wire [31:0] imm_u = {instr[31:12], 12'd0};
     wire [31:0] imm_j = {{11{instr[31]}}, instr[31], instr[19:12], instr[20], instr[30:21], 1'b0};
+
+    reg csr_known;
+    always @(*) begin
+        case (instr[31:20])
+            12'h300, 12'h301, 12'h304, 12'h305, 12'h340, 12'h341, 12'h342, 12'h343, 12'h344, 12'hF14,
+            12'hC00, 12'hC80, 12'hC02, 12'hC82, 12'hB00, 12'hB80, 12'hB02, 12'hB82:
+                     csr_known = 1'b1;
+            default: csr_known = 1'b0;
+        endcase
+    end
 
     // funct3 -> ALU op for OP / OP-IMM (funct7[5] picks SUB and SRA)
     reg [3:0] arith_op;
@@ -73,6 +85,8 @@ module bzbz_decode (
         uses_rs1 = 1'b0;
         uses_rs2 = 1'b0;
         halt     = 1'b0;
+        csr      = 1'b0;
+        mret     = 1'b0;
         illegal  = 1'b0;
 
         case (opcode)
@@ -124,11 +138,15 @@ module bzbz_decode (
             `OPC_SYSTEM: begin
                 if (funct3 == 3'b000) begin
                     halt = (instr[31:7] == 25'd0) || (instr[31:7] == 25'h2000);  // ecall / ebreak
-                    illegal = !halt;
+                    mret = (instr[31:7] == 25'h604000);
+                    // wfi (0x10500073) waits for nothing: a nop is a legal implementation
+                    illegal = !halt && !mret && (instr[31:7] != 25'h20A000);
                 end else begin
-                    // Zicsr: only the read-only counters are implemented, writes are ignored
-                    wb_sel = `WB_CSR; reg_we = 1'b1;
-                    illegal = (funct3 == 3'b100);
+                    wb_sel = `WB_CSR; reg_we = 1'b1; csr = 1'b1; uses_rs1 = !funct3[2];
+                    // csrrs/csrrc with rs1 = x0 (or a zero immediate) only read, so they may
+                    // touch the read-only CSRs (address bits 11:10 = 11); everything else writes
+                    illegal = (funct3 == 3'b100) || !csr_known ||
+                              ((funct3[1:0] == 2'b01 || rs1 != 5'd0) && instr[31:30] == 2'b11);
                 end
             end
             default: illegal = 1'b1;
@@ -136,7 +154,7 @@ module bzbz_decode (
 
         if (illegal) begin
             reg_we = 1'b0; mem_re = 1'b0; mem_we = 1'b0;
-            branch = 1'b0; jal = 1'b0; jalr = 1'b0; muldiv = 1'b0;
+            branch = 1'b0; jal = 1'b0; jalr = 1'b0; muldiv = 1'b0; csr = 1'b0;
         end
     end
 endmodule

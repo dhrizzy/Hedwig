@@ -18,7 +18,10 @@ REGS.update({f"x{i}": i for i in range(32)})
 REGS["fp"] = 8
 
 CSRS = {"cycle": 0xC00, "cycleh": 0xC80, "instret": 0xC02, "instreth": 0xC82,
-        "mcycle": 0xB00, "mcycleh": 0xB80, "minstret": 0xB02, "minstreth": 0xB82}
+        "mcycle": 0xB00, "mcycleh": 0xB80, "minstret": 0xB02, "minstreth": 0xB82,
+        "mstatus": 0x300, "misa": 0x301, "mie": 0x304, "mtvec": 0x305, "mscratch": 0x340,
+        "mepc": 0x341, "mcause": 0x342, "mtval": 0x343, "mip": 0x344, "mhartid": 0xF14}
+CSR_OPS = {"csrrw": 1, "csrrs": 2, "csrrc": 3, "csrrwi": 5, "csrrsi": 6, "csrrci": 7}
 
 R_TYPE = {  # name: (funct7, funct3)
     "add": (0x00, 0), "sub": (0x20, 0), "sll": (0x00, 1), "slt": (0x00, 2), "sltu": (0x00, 3),
@@ -170,9 +173,24 @@ class Assembler:
             return [0x00100073]
         if op == "fence":
             return [0x0FF0000F]
-        if op in ("csrr", "csrrs"):
-            csr = CSRS.get(a[1].strip().lower()) if a[1].strip().lower() in CSRS else self.value(a[1])
-            return [(csr << 20) | (2 << 12) | (self.reg(a[0]) << 7) | 0x73]
+        if op == "mret":
+            return [0x30200073]
+        if op == "wfi":
+            return [0x10500073]
+        csr_pseudo = {"csrr": ("csrrs", lambda: [a[0], a[1], "x0"]),
+                      "csrw": ("csrrw", lambda: ["x0", a[0], a[1]]),
+                      "csrs": ("csrrs", lambda: ["x0", a[0], a[1]]),
+                      "csrc": ("csrrc", lambda: ["x0", a[0], a[1]]),
+                      "csrwi": ("csrrwi", lambda: ["x0", a[0], a[1]])}
+        if op in csr_pseudo:
+            op, a = csr_pseudo[op][0], csr_pseudo[op][1]()
+        if op in CSR_OPS:
+            if len(a) == 2:  # older two-operand "csrrs rd, csr" form
+                a = [a[0], a[1], "x0"]
+            name = a[1].strip().lower()
+            csr = CSRS[name] if name in CSRS else self.value(a[1])
+            src = self.value(a[2]) & 31 if CSR_OPS[op] & 4 else self.reg(a[2])
+            return [(csr << 20) | (src << 15) | (CSR_OPS[op] << 12) | (self.reg(a[0]) << 7) | 0x73]
         if op in ("rdcycle", "rdcycleh", "rdinstret", "rdinstreth"):
             return [(CSRS[op[2:]] << 20) | (2 << 12) | (self.reg(a[0]) << 7) | 0x73]
         # ---- pseudo-instructions

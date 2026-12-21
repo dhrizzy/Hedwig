@@ -2,6 +2,7 @@
   "name": "hedwig",
   "top": "hedwig_top",
   "sources": [
+    "ip/bzbz/bzbz_timer.v",
     "ip/bzbz/bzbz_alu.v",
     "ip/bzbz/bzbz_decode.v",
     "ip/bzbz/bzbz_regfile.v",
@@ -17,8 +18,12 @@
     "rtl/hedwig_soc.v",
     "rtl/hedwig_top.v"
   ],
-  "testbenches": ["sim/tb_hedwig.v"],
-  "constraints": ["constraints/ulx3s.lpf"],
+  "testbenches": [
+    "sim/tb_hedwig.v"
+  ],
+  "constraints": [
+    "constraints/ulx3s.lpf"
+  ],
   "family": "ECP5",
   "part": "85k",
   "package": "CABGA381",

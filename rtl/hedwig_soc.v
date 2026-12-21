@@ -8,6 +8,7 @@
 //   0x8000_0000                 LEDs
 //   0x8000_0004                 UART: write = send byte, read bit 0 = busy
 //   0x8000_0008                 cycle counter (low 32 bits)
+//   0x8000_0010 - 0x8000_001C   machine timer: mtime, mtimecmp (timer interrupt)
 //   0x9000_0000 - 0x9000_FFFF   Clanker registers and operand/result windows
 //
 // Every slave answers a read one cycle after the request, which is the only bus rule the
@@ -31,12 +32,14 @@ module hedwig_soc #(
     wire [3:0]  dmem_wstrb;
     wire        dmem_re;
     wire [63:0] cycles, instret;
+    wire        irq_timer, npu_done;
 
     bzbz_core cpu (
         .clk(clk), .rst(rst),
         .imem_addr(imem_addr), .imem_rdata(imem_rdata),
         .dmem_addr(dmem_addr), .dmem_wdata(dmem_wdata), .dmem_wstrb(dmem_wstrb),
         .dmem_re(dmem_re), .dmem_rdata(dmem_rdata),
+        .irq_timer(irq_timer), .irq_external(npu_done),  // Clanker's done flag is the external IRQ
         .halted(halted), .trap(trap), .cycles(cycles), .instret(instret)
     );
 
@@ -46,7 +49,7 @@ module hedwig_soc #(
     wire sel_npu = dmem_addr[31:28] == 4'h9;
 
     reg [1:0] rsel;      // which slave answers the read in the next cycle
-    always @(posedge clk) rsel <= sel_npu ? 2'd2 : sel_io ? 2'd1 : 2'd0;
+    always @(posedge clk) rsel <= sel_npu ? 2'd2 : (sel_io && dmem_addr[4]) ? 2'd3 : sel_io ? 2'd1 : 2'd0;
 
     // ---------------------------------------------------------------- RAM
     wire [31:0] ram_rdata;
@@ -72,7 +75,14 @@ module hedwig_soc #(
     reg  [7:0]  led_q;
     reg  [31:0] io_rdata;
     wire        uart_busy;
-    wire        io_wr = sel_io && dmem_wstrb[0];
+    wire        io_low = sel_io && !dmem_addr[4];
+    wire        io_wr  = io_low && dmem_wstrb[0];
+    wire [31:0] tmr_rdata;
+
+    bzbz_timer timer (
+        .clk(clk), .rst(rst), .sel(sel_io && dmem_addr[4]), .addr(dmem_addr[3:2]), .wdata(dmem_wdata),
+        .we(dmem_wstrb != 4'd0), .rdata(tmr_rdata), .irq(irq_timer)
+    );
 
     always @(posedge clk) begin
         if (rst) led_q <= 8'd0;
@@ -91,7 +101,6 @@ module hedwig_soc #(
 
     // ---------------------------------------------------------------- Clanker
     wire [31:0] npu_rdata;
-    wire        npu_done;
 
     clanker #(.N(8), .KMAX(256)) npu (
         .clk(clk), .rst(rst), .sel(sel_npu), .addr(dmem_addr[15:0]), .wdata(dmem_wdata),
@@ -100,7 +109,8 @@ module hedwig_soc #(
         .m_rdata(ram_rdata)
     );
 
-    assign dmem_rdata = (rsel == 2'd2) ? npu_rdata : (rsel == 2'd1) ? io_rdata : ram_rdata;
+    assign dmem_rdata = (rsel == 2'd2) ? npu_rdata : (rsel == 2'd3) ? tmr_rdata :
+                        (rsel == 2'd1) ? io_rdata : ram_rdata;
     assign led = trap ? 8'hff : led_q;
 endmodule
 
