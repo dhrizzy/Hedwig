@@ -12,6 +12,9 @@
 //
 // Every slave answers a read one cycle after the request, which is the only bus rule the
 // core needs, so there is no handshake and no wait state anywhere.
+//
+// During a Clanker DMA run Clanker drives the RAM's data port instead of the CPU. The firmware
+// only polls Clanker until it is done; simulation flags any CPU access to RAM in that window.
 module hedwig_soc #(
     parameter CLK_HZ  = 25_000_000,
     parameter BAUD    = 115_200,
@@ -47,11 +50,23 @@ module hedwig_soc #(
 
     // ---------------------------------------------------------------- RAM
     wire [31:0] ram_rdata;
+    wire        dma_active;
+    wire [31:0] dma_addr, dma_wdata;
+    wire [3:0]  dma_wstrb;
+
     bzbz_ram #(.WORDS(8192), .INIT(PROGRAM)) ram (
         .clk(clk), .i_addr(imem_addr), .i_rdata(imem_rdata),
-        .d_addr(dmem_addr), .d_wdata(dmem_wdata), .d_wstrb(sel_ram ? dmem_wstrb : 4'd0),
+        .d_addr(dma_active ? dma_addr : dmem_addr),
+        .d_wdata(dma_active ? dma_wdata : dmem_wdata),
+        .d_wstrb(dma_active ? dma_wstrb : sel_ram ? dmem_wstrb : 4'd0),
         .d_rdata(ram_rdata)
     );
+
+`ifndef SYNTHESIS
+    always @(posedge clk)
+        if (dma_active && sel_ram && (dmem_re || dmem_wstrb != 4'd0))
+            $display("ERROR: CPU accessed RAM at %h during a Clanker DMA run", dmem_addr);
+`endif
 
     // ---------------------------------------------------------------- LEDs, UART, counter
     reg  [7:0]  led_q;
@@ -80,7 +95,9 @@ module hedwig_soc #(
 
     clanker #(.N(8), .KMAX(256)) npu (
         .clk(clk), .rst(rst), .sel(sel_npu), .addr(dmem_addr[15:0]), .wdata(dmem_wdata),
-        .wstrb(sel_npu ? dmem_wstrb : 4'd0), .rdata(npu_rdata), .done(npu_done)
+        .wstrb(sel_npu ? dmem_wstrb : 4'd0), .rdata(npu_rdata), .done(npu_done),
+        .m_active(dma_active), .m_addr(dma_addr), .m_wdata(dma_wdata), .m_wstrb(dma_wstrb),
+        .m_rdata(ram_rdata)
     );
 
     assign dmem_rdata = (rsel == 2'd2) ? npu_rdata : (rsel == 2'd1) ? io_rdata : ram_rdata;

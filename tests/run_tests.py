@@ -31,7 +31,9 @@ def main():
     r = subprocess.run(["vvp", "-n", str(build / "tb.vvp"), f"+prog={ROOT / 'sw' / 'hedwig.hex'}", "+novcd"],
                        capture_output=True, text=True)
     print("\n".join(l for l in r.stdout.splitlines() if not l.startswith(("WARNING", "VCD info"))).strip())
-    sys.exit(0 if "\nPASS" in r.stdout else 1)
+    expected = ("CPU, simple loop", "CPU, optimised loop", "Clanker, CPU copies", "Clanker, DMA", "PASS: all")
+    ok = "\nPASS" in r.stdout and "ERROR" not in r.stdout and all(e in r.stdout for e in expected)
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":
