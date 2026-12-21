@@ -5,22 +5,28 @@ Hedwig is a small RISC-V system-on-chip with a matrix accelerator attached. The
 [Clanker](https://github.com/dhrizzy/Clanker) engine (8x8 int8 systolic array) share one
 memory-mapped bus with RAM, the LEDs and a UART. It all fits on a ULX3S 85F.
 
-The demo firmware multiplies an 8x64 int8 matrix by a 64x8 one on Clanker and again on the CPU,
-checks that all 64 results agree, and prints the cycle counts:
+The demo firmware multiplies an 8x64 int8 matrix by a 64x8 one four ways, checks that all four
+give the same 64 results, and prints the cycle counts. This is the actual output; the testbench
+decodes it straight off the UART pin:
 
 ```
 Hedwig SoC: BZBZ RV32IM + Clanker 8x8 NPU
 8x64 * 64x8 int8 matrix multiply
-  Clanker end to end : 4179 cycles
-  Clanker compute    : 99 cycles
-  CPU                : 50648 cycles
-  speed-up           : 12x end to end, 511x compute only
-PASS: all 64 results match
+  CPU, simple loop          : 50648 cycles
+  CPU, optimised loop       : 31421 cycles
+  Clanker, CPU copies data  : 4179 cycles
+    of which the array runs : 99 cycles
+  Clanker, DMA              : 437 cycles
+  speed-up vs optimised CPU : 71x with DMA, 7x with CPU copy
+  speed-up vs simple CPU    : 115x with DMA, 12x with CPU copy
+PASS: all 64 results match in all four runs
 ```
 
-The testbench decodes that straight off the UART pin. The two Clanker numbers differ because
-4,080 of the 4,179 end-to-end cycles are the CPU copying A and B into Clanker's operand banks,
-one store per four bytes, and reading the 64 results back. The array itself finishes in 99.
+The headline is 71x: Clanker with DMA against the better of the two CPU loops. The optimised
+loop loads four int8 values per `lw` and sign-extends them with shifts; the simple one does a
+`lb` per element. When the CPU copies the operands into Clanker itself, the array's 99 cycles
+are lost in 4,080 cycles of copying, one store per four bytes. With DMA, Clanker reads a word
+per cycle straight from RAM and writes the results back on its own.
 
 ## Memory map
 
@@ -30,26 +36,33 @@ one store per four bytes, and reading the 64 results back. The array itself fini
 | `0x8000_0000` | LEDs |
 | `0x8000_0004` | UART: write sends a byte, bit 0 of a read means busy |
 | `0x8000_0008` | cycle counter |
+| `0x8000_0010` to `0x8000_001C` | machine timer: `mtime`, `mtimecmp` |
 | `0x9000_0000` to `0x9000_FFFF` | Clanker ([register map](https://github.com/dhrizzy/Clanker#register-map)) |
 
 Every device on the bus answers a read exactly one cycle after it's asked, and that's the only
 bus rule the CPU depends on. So there's no handshake and no wait-state logic anywhere.
 
+During a DMA run Clanker drives the RAM's data port instead of the CPU, so the firmware only
+polls Clanker until it is done; the simulation reports any CPU access to RAM in that window as
+an error. Clanker's done flag is also wired to the CPU's external interrupt input.
+
 ## Numbers
 
-On the ECP5-85F with Yosys and nextpnr it uses 14,029 LUTs (16%), 5,517 flip-flops, 68 DSP
-multipliers (64 in Clanker, 4 in the CPU) and 48 block RAMs. It closes timing at 38.2 MHz, and the
+On the ECP5-85F with Yosys and nextpnr it uses 16,414 LUTs (19%), 6,101 flip-flops, 68 DSP
+multipliers (64 in Clanker, 4 in the CPU) and 48 block RAMs. It closes timing at 42.4 MHz, and the
 board clock is 25 MHz.
 
 ## The firmware
 
-[`sw/hedwig.S`](sw/hedwig.S) is plain RV32IM assembly, built with BZBZ's assembler. It:
+[`sw/hedwig.S`](sw/hedwig.S) is plain RV32IM assembly, built with BZBZ's assembler. It fills A
+(row-major) and B (column-major) with pseudo-random int8 values from an LCG, then:
 
-1. fills A (row-major) and B (column-major) with pseudo-random int8 values from an LCG
-2. copies them into Clanker's operand banks, four bytes per store
-3. sets K = 64, starts Clanker, waits for done and times it with the cycle counter
-4. does the same 64 dot products on the CPU with `lb`, `mul` and `add`
-5. compares the two, prints both timings and the speed-up, and lights all the LEDs if they match
+1. copies A and B into Clanker's operand banks, starts it, waits for done and copies C back out
+2. points Clanker's DMA at A, B and a result buffer in RAM and starts it in DMA mode
+3. runs the simple CPU loop (`lb`, `mul`, `add`, addresses recomputed each step)
+4. runs the optimised CPU loop (`lw` four values at a time, pointers bumped, loads scheduled
+   ahead of their use)
+5. compares all four results, prints the timings and lights every LED if they all match
 
 ## Running it
 
