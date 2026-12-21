@@ -1,7 +1,7 @@
 # Hedwig
 
 Hedwig is a small RISC-V system-on-chip with a matrix accelerator attached. The
-[BZBZ](https://github.com/dhrizzy/BZBZ) CPU (5-stage RV32IM) and the
+[BZBZ](https://github.com/dhrizzy/BZBZ) CPU (6-stage RV32IM) and the
 [Clanker](https://github.com/dhrizzy/Clanker) engine (8x8 int8 systolic array) share one
 memory-mapped bus with RAM, the LEDs and a UART. It all fits on a ULX3S 85F.
 
@@ -11,16 +11,16 @@ checks that all 64 results agree, and prints the cycle counts:
 ```
 Hedwig SoC: BZBZ RV32IM + Clanker 8x8 NPU
 8x64 * 64x8 int8 matrix multiply
-  Clanker end to end : 4118 cycles
-  Clanker compute    : 103 cycles
-  CPU                : 46552 cycles
-  speed-up           : 11x end to end, 451x compute only
+  Clanker end to end : 4179 cycles
+  Clanker compute    : 99 cycles
+  CPU                : 50648 cycles
+  speed-up           : 12x end to end, 511x compute only
 PASS: all 64 results match
 ```
 
 The testbench decodes that straight off the UART pin. The two Clanker numbers differ because
-97% of the end-to-end time is the CPU copying A and B into Clanker's operand banks, one store
-per four bytes, and reading the 64 results back. The array itself finishes in 103 cycles.
+4,080 of the 4,179 end-to-end cycles are the CPU copying A and B into Clanker's operand banks,
+one store per four bytes, and reading the 64 results back. The array itself finishes in 99.
 
 ## Memory map
 
@@ -37,8 +37,8 @@ bus rule the CPU depends on. So there's no handshake and no wait-state logic any
 
 ## Numbers
 
-On the ECP5-85F with Yosys and nextpnr it uses 14,221 LUTs (17%), 5,440 flip-flops, 68 DSP
-multipliers (64 in Clanker, 4 in the CPU) and 48 block RAMs. It closes timing at 30 MHz, and the
+On the ECP5-85F with Yosys and nextpnr it uses 14,029 LUTs (16%), 5,517 flip-flops, 68 DSP
+multipliers (64 in Clanker, 4 in the CPU) and 48 block RAMs. It closes timing at 38.2 MHz, and the
 board clock is 25 MHz.
 
 ## The firmware
