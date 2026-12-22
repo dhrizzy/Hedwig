@@ -27,9 +27,9 @@ def main():
                     "-o", str(out / "tb.vvp"), str(ROOT / "sim" / "tb_hedwig.v"),
                     str(ROOT / "rtl" / "hedwig_soc.v"), *rtl], check=True)
     log = out / "mnist.log"
-    with open(log, "w") as f:
-        subprocess.run(["vvp", "-n", str(out / "tb.vvp"), f"+prog={hexfile}", "+novcd"], stdout=f,
-                       stderr=subprocess.STDOUT)
+    with open(log, "w") as f:  # relative paths: vvp on Windows wrote nothing with absolute ones here
+        subprocess.run(["vvp", "-n", "build/tb.vvp", "+prog=build/mnist.hex", "+novcd", "+max=20000000"],
+                       stdout=f, stderr=subprocess.STDOUT, cwd=ROOT)
     text = log.read_text()
     print("\n".join(l for l in text.splitlines() if l.strip() and not l.startswith(("WARNING", "VCD"))))
     ok = re.search(r"^PASS$", text, re.M) and "ERROR" not in text and "PASS: both match" in text

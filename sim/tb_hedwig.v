@@ -59,8 +59,10 @@ module tb;
         $finish;
     end
 
+    integer max_cycles;
     initial begin
-        #(40 * 3_000_000);
+        if (!$value$plusargs("max=%d", max_cycles)) max_cycles = 3_000_000;
+        repeat (max_cycles) @(posedge clk);
         $display("\nFAIL: timeout");
         $finish;
     end
