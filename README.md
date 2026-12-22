@@ -57,6 +57,36 @@ python nn/train.py          # PyTorch; downloads MNIST, rewrites sw/c/mnist_data
 python tests/run_c.py mnist # RISC-V GCC + Icarus Verilog: build the firmware, run it, check it
 ```
 
+## SDRAM
+
+[`rtl/hedwig_sdram.v`](rtl/hedwig_sdram.v) drives the ULX3S's 32 MiB SDRAM (16 bits wide, 4 banks).
+Each 32-bit word is a burst of two columns at CAS latency 2; every access opens its row and
+closes it with auto-precharge, and a refresh goes in every 7.2 us between accesses. The SDRAM is
+clocked with the inverted system clock, so it samples commands mid-cycle.
+
+[`sim/sdram_model.v`](sim/sdram_model.v) is a behavioural SDRAM written from the datasheet's
+command table rather than from the controller. It stores the data and reports protocol errors:
+accesses to a closed row, ACTIVE on an open bank, tRCD violations, refresh with a bank open or
+too long without one, commands before the mode register is set.
+
+`sw/c/sdram_test.c` writes 256 KiB of pseudo-random words (eight times the on-chip RAM), reads
+them back and checks byte and halfword stores:
+
+```
+Hedwig SDRAM test: 256 KiB
+  write: 10 cycles per word
+  read : 16 cycles per word
+  errors: 0
+PASS: SDRAM reads back what was written
+```
+
+Those counts include the C loop around each access. Code still runs from the 32 KiB block RAM;
+the SDRAM is for data.
+
+```bash
+python tests/run_c.py sdram_test
+```
+
 ## Memory map
 
 | Address | |
@@ -65,11 +95,14 @@ python tests/run_c.py mnist # RISC-V GCC + Icarus Verilog: build the firmware, r
 | `0x8000_0000` | LEDs |
 | `0x8000_0004` | UART: write sends a byte, bit 0 of a read means busy |
 | `0x8000_0008` | cycle counter |
+| `0x4000_0000` to `0x41FF_FFFF` | SDRAM, 32 MiB |
 | `0x8000_0010` to `0x8000_001C` | machine timer: `mtime`, `mtimecmp` |
 | `0x9000_0000` to `0x9000_FFFF` | Clanker ([register map](https://github.com/dhrizzy/Clanker#register-map)) |
 
-Every device on the bus answers a read exactly one cycle after it's asked, and that's the only
-bus rule the CPU depends on. So there's no handshake and no wait-state logic anywhere.
+The CPU's data port is a pipelined Wishbone-style bus: a request is taken when `stb && !stall`
+and answered with `ack`. The block RAM, the I/O registers and Clanker never stall and answer in
+the next cycle, so they cost nothing extra. The SDRAM controller stalls while it is busy and acks
+when its access is done.
 
 During a DMA run Clanker drives the RAM's data port instead of the CPU, so the firmware only
 polls Clanker until it is done; the simulation reports any CPU access to RAM in that window as
@@ -114,13 +147,13 @@ Then open the ULX3S serial port at 115200 baud and press reset.
 ## Files
 
 ```
-rtl/          hedwig_soc.v (bus, address decode, peripherals), hedwig_top.v (ULX3S wrapper)
+rtl/          hedwig_soc.v (bus, address decode, peripherals), hedwig_sdram.v, hedwig_top.v (ULX3S)
 ip/bzbz/      the CPU, copied from BZBZ
 ip/clanker/   the accelerator, copied from Clanker
 sw/           hedwig.S firmware, the assembler and the reference simulator
 sw/c/         C flow (crt0, linker script, build.py) and the MNIST firmware
 nn/           train.py: PyTorch training and int8 export
-sim/          tb_hedwig.v boots the firmware and decodes the UART line
+sim/          tb_hedwig.v boots the firmware and decodes the UART line; sdram_model.v
 ```
 
 ## License
