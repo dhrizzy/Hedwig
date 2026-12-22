@@ -28,6 +28,35 @@ loop loads four int8 values per `lw` and sign-extends them with shifts; the simp
 are lost in 4,080 cycles of copying, one store per four bytes. With DMA, Clanker reads a word
 per cycle straight from RAM and writes the results back on its own.
 
+## A real network: MNIST
+
+`sw/c/mnist.c` runs a small handwritten-digit classifier, an int8 MLP with 196 inputs (MNIST
+downsampled to 14x14), 32 hidden units and 10 outputs, on the first 64 images of the MNIST test
+set. It runs every image twice, once in plain C on the CPU and once on Clanker, where each batch
+of 8 images is 4 DMA runs for the hidden layer (Clanker does the bias, shift, ReLU and int8
+saturation) and 2 for the output layer.
+
+```
+Hedwig MNIST: int8 MLP 196-32-10, first 64 test images
+  CPU     : 61/64 correct, 60109 cycles per image, 0 differ from the Python int8 model
+  Clanker : 61/64 correct, 1239 cycles per image, 0 differ from the Python int8 model
+  speed-up: 48x
+PASS: both match the Python int8 model on every image
+```
+
+At the 25 MHz board clock that is 416 images per second on the CPU and 20,178 on Clanker.
+
+[`nn/train.py`](nn/train.py) trains the network in PyTorch, quantizes it to int8 and writes
+`sw/c/mnist_data.h` (weights, the 64 images, their labels and the predictions of an integer-only
+Python model that does exactly the arithmetic Hedwig does). On all 10,000 test images that int8
+model scores 93.82% (the float network: 93.93%); the firmware must reproduce its predictions
+exactly, and on the 64 images it carries it does.
+
+```bash
+python nn/train.py          # PyTorch; downloads MNIST, rewrites sw/c/mnist_data.h
+python tests/run_mnist.py   # RISC-V GCC + Icarus Verilog: build the firmware, run it, check it
+```
+
 ## Memory map
 
 | Address | |
@@ -89,6 +118,8 @@ rtl/          hedwig_soc.v (bus, address decode, peripherals), hedwig_top.v (ULX
 ip/bzbz/      the CPU, copied from BZBZ
 ip/clanker/   the accelerator, copied from Clanker
 sw/           hedwig.S firmware, the assembler and the reference simulator
+sw/c/         C flow (crt0, linker script, build.py) and the MNIST firmware
+nn/           train.py: PyTorch training and int8 export
 sim/          tb_hedwig.v boots the firmware and decodes the UART line
 ```
 
