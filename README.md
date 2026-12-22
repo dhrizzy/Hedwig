@@ -110,8 +110,9 @@ an error. Clanker's done flag is also wired to the CPU's external interrupt inpu
 
 ## Numbers
 
-On the ECP5-85F with Yosys and nextpnr it uses 16,414 LUTs (19%), 6,101 flip-flops, 68 DSP
-multipliers (64 in Clanker, 4 in the CPU) and 48 block RAMs. It closes timing at 42.4 MHz, and the
+On the ECP5-85F with Yosys and nextpnr it uses 16,757 LUTs (20%), 6,293 flip-flops, 68 DSP
+multipliers (64 in Clanker, 4 in the CPU) and 48 block RAMs, SDRAM controller included. It closes
+timing at 43.5 MHz, and the
 board clock is 25 MHz.
 
 ## The firmware
