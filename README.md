@@ -54,7 +54,7 @@ exactly, and on the 64 images it carries it does.
 
 ```bash
 python nn/train.py          # PyTorch; downloads MNIST, rewrites sw/c/mnist_data.h
-python tests/run_mnist.py   # RISC-V GCC + Icarus Verilog: build the firmware, run it, check it
+python tests/run_c.py mnist # RISC-V GCC + Icarus Verilog: build the firmware, run it, check it
 ```
 
 ## Memory map
