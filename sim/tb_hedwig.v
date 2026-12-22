@@ -16,9 +16,19 @@ module tb;
     wire [7:0] led;
     wire       tx, halted, trap;
 
-    hedwig_soc #(.CLK_HZ(CLK_HZ), .BAUD(BAUD), .PROGRAM("")) soc (
-        .clk(clk), .rst(rst), .led(led), .uart_tx(tx), .halted(halted), .trap(trap)
+    wire        sd_clk, sd_cke, sd_csn, sd_rasn, sd_casn, sd_wen;
+    wire [1:0]  sd_ba, sd_dqm;
+    wire [12:0] sd_a;
+    wire [15:0] sd_d;
+    hedwig_soc #(.CLK_HZ(CLK_HZ), .BAUD(BAUD), .PROGRAM(""), .SDRAM_INIT_CYCLES(20)) soc (
+        .clk(clk), .rst(rst), .led(led), .uart_tx(tx), .halted(halted), .trap(trap),
+        .sdram_clk(sd_clk), .sdram_cke(sd_cke), .sdram_csn(sd_csn), .sdram_rasn(sd_rasn),
+        .sdram_casn(sd_casn), .sdram_wen(sd_wen), .sdram_ba(sd_ba), .sdram_a(sd_a),
+        .sdram_dqm(sd_dqm), .sdram_d(sd_d)
     );
+
+    sdram_model sdram (.clk(sd_clk), .cke(sd_cke), .csn(sd_csn), .rasn(sd_rasn), .casn(sd_casn), .wen(sd_wen),
+                       .ba(sd_ba), .a(sd_a), .dqm(sd_dqm), .dq(sd_d));
 
     // ---------------------------------------------------------------- serial receiver
     reg [8*512-1:0] text;

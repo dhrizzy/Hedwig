@@ -9,28 +9,42 @@
 //   0x8000_0004                 UART: write = send byte, read bit 0 = busy
 //   0x8000_0008                 cycle counter (low 32 bits)
 //   0x8000_0010 - 0x8000_001C   machine timer: mtime, mtimecmp (timer interrupt)
+//   0x4000_0000 - 0x41FF_FFFF   SDRAM, 32 MiB
 //   0x9000_0000 - 0x9000_FFFF   Clanker registers and operand/result windows
 //
-// Every slave answers a read one cycle after the request, which is the only bus rule the
-// core needs, so there is no handshake and no wait state anywhere.
+// The CPU's data port is a pipelined Wishbone-style bus: a request is taken when stb && !stall
+// and answered with ack. RAM, I/O and Clanker never stall and ack in the next cycle; the SDRAM
+// controller stalls while it is busy and acks when its access is done.
 //
 // During a Clanker DMA run Clanker drives the RAM's data port instead of the CPU. The firmware
 // only polls Clanker until it is done; simulation flags any CPU access to RAM in that window.
 module hedwig_soc #(
     parameter CLK_HZ  = 25_000_000,
     parameter BAUD    = 115_200,
-    parameter PROGRAM = "sw/hedwig.hex"
+    parameter PROGRAM = "sw/hedwig.hex",
+    parameter SDRAM_INIT_CYCLES = 5000
 ) (
-    input  wire       clk,
-    input  wire       rst,
-    output wire [7:0] led,
-    output wire       uart_tx,
-    output wire       halted,
-    output wire       trap
+    input  wire        clk,
+    input  wire        rst,
+    output wire [7:0]  led,
+    output wire        uart_tx,
+    output wire        halted,
+    output wire        trap,
+    // SDRAM
+    output wire        sdram_clk,
+    output wire        sdram_cke,
+    output wire        sdram_csn,
+    output wire        sdram_rasn,
+    output wire        sdram_casn,
+    output wire        sdram_wen,
+    output wire [1:0]  sdram_ba,
+    output wire [12:0] sdram_a,
+    output wire [1:0]  sdram_dqm,
+    inout  wire [15:0] sdram_d
 );
     wire [31:0] imem_addr, imem_rdata, dmem_addr, dmem_wdata, dmem_rdata;
     wire [3:0]  dmem_wstrb;
-    wire        dmem_re;
+    wire        dmem_re, dmem_stb, dmem_stall, dmem_ack;
     wire [63:0] cycles, instret;
     wire        irq_timer, npu_done;
 
@@ -38,7 +52,8 @@ module hedwig_soc #(
         .clk(clk), .rst(rst),
         .imem_addr(imem_addr), .imem_rdata(imem_rdata),
         .dmem_addr(dmem_addr), .dmem_wdata(dmem_wdata), .dmem_wstrb(dmem_wstrb),
-        .dmem_re(dmem_re), .dmem_rdata(dmem_rdata),
+        .dmem_re(dmem_re), .dmem_stb(dmem_stb), .dmem_stall(dmem_stall), .dmem_ack(dmem_ack),
+        .dmem_rdata(dmem_rdata),
         .irq_timer(irq_timer), .irq_external(npu_done),  // Clanker's done flag is the external IRQ
         .halted(halted), .trap(trap), .cycles(cycles), .instret(instret)
     );
@@ -47,6 +62,24 @@ module hedwig_soc #(
     wire sel_ram = dmem_addr[31:28] == 4'h0;
     wire sel_io  = dmem_addr[31:28] == 4'h8;
     wire sel_npu = dmem_addr[31:28] == 4'h9;
+    wire sel_sdr = dmem_addr[31:28] == 4'h4;
+
+    // ---------------------------------------------------------------- bus handshake
+    wire        sdr_stall, sdr_ack;
+    wire [31:0] sdr_rdata;
+    reg         fast_ack = 1'b0;            // RAM, I/O and Clanker answer in the next cycle
+    always @(posedge clk) fast_ack <= dmem_stb && !sel_sdr;
+    assign dmem_stall = sel_sdr && sdr_stall;
+    assign dmem_ack   = fast_ack || sdr_ack;
+
+    hedwig_sdram #(.INIT_CYCLES(SDRAM_INIT_CYCLES)) sdram (
+        .clk(clk), .rst(rst),
+        .stb(dmem_stb && sel_sdr), .addr(dmem_addr[24:0]), .wdata(dmem_wdata), .wstrb(dmem_wstrb),
+        .stall(sdr_stall), .ack(sdr_ack), .rdata(sdr_rdata),
+        .sdram_clk(sdram_clk), .sdram_cke(sdram_cke), .sdram_csn(sdram_csn), .sdram_rasn(sdram_rasn),
+        .sdram_casn(sdram_casn), .sdram_wen(sdram_wen), .sdram_ba(sdram_ba), .sdram_a(sdram_a),
+        .sdram_dqm(sdram_dqm), .sdram_d(sdram_d)
+    );
 
     reg [1:0] rsel;      // which slave answers the read in the next cycle
     always @(posedge clk) rsel <= sel_npu ? 2'd2 : (sel_io && dmem_addr[4]) ? 2'd3 : sel_io ? 2'd1 : 2'd0;
@@ -109,7 +142,7 @@ module hedwig_soc #(
         .m_rdata(ram_rdata)
     );
 
-    assign dmem_rdata = (rsel == 2'd2) ? npu_rdata : (rsel == 2'd3) ? tmr_rdata :
+    assign dmem_rdata = sdr_ack ? sdr_rdata : (rsel == 2'd2) ? npu_rdata : (rsel == 2'd3) ? tmr_rdata :
                         (rsel == 2'd1) ? io_rdata : ram_rdata;
     assign led = trap ? 8'hff : led_q;
 endmodule

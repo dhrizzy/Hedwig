@@ -13,9 +13,12 @@
 //  * with mtvec = 0 (no handler installed) a trap stops the core instead: ecall / ebreak halt it,
 //    anything else halts it with trap = 1. The test programs end that way.
 //
-// Both buses have a fixed one-cycle read latency (synchronous block RAM):
-//   imem: address in cycle t, instruction in t+1
-//   dmem: request in MEM1, read data back in MEM2
+// imem has a fixed one-cycle read latency (synchronous block RAM): address in t, instruction in t+1.
+// dmem is a pipelined Wishbone-style port with one request outstanding:
+//   MEM1 drives dmem_stb with the address/strobes; the request is taken when stb && !dmem_stall.
+//   The slave answers with dmem_ack (and dmem_rdata for a read) one or more cycles later.
+//   Until the request is taken and answered the whole pipeline holds still (ce = 0). A slave that
+//   never stalls and acks in the next cycle (block RAM) costs nothing extra.
 module bzbz_core #(
     parameter [31:0] RESET_PC = 32'h0000_0000
 ) (
@@ -29,6 +32,9 @@ module bzbz_core #(
     output wire [31:0] dmem_wdata,
     output wire [3:0]  dmem_wstrb,
     output wire        dmem_re,
+    output wire        dmem_stb,
+    input  wire        dmem_stall,
+    input  wire        dmem_ack,
     input  wire [31:0] dmem_rdata,
 
     input  wire        irq_timer,     // mtime >= mtimecmp; both irq inputs must be synchronous to clk
@@ -38,6 +44,10 @@ module bzbz_core #(
     output reg         trap,          // stopped on a trap with no handler installed
     output reg  [63:0] cycles,
     output reg  [63:0] instret
+`ifdef RISCV_FORMAL
+    ,
+    `RVFI_OUTPUTS
+`endif
 );
     // ---------------------------------------------------------------- hazard wiring
     wire stall_ex;        // divider busy: freeze IF/ID/EX
@@ -46,7 +56,8 @@ module bzbz_core #(
     wire [31:0] redirect_pc;
     reg  stopping;        // ecall or trap is on its way to WB; fetch nothing new
 
-    wire freeze_front = stall_ex | stall_id | stopping | halted;
+    wire ce;              // whole pipeline advances (data bus not waiting)
+    wire freeze_front = stall_ex | stall_id | stopping | halted | !ce;
 
     // ================================================================= IF
     reg  [31:0] pc_f;     // next address to fetch
@@ -61,7 +72,7 @@ module bzbz_core #(
             pc_f    <= RESET_PC;
             pc_d    <= RESET_PC;
             valid_d <= 1'b0;
-        end else if (flush) begin
+        end else if (ce && flush) begin
             pc_f    <= redirect_pc;
             valid_d <= 1'b0;
         end else if (!freeze_front) begin
@@ -108,12 +119,13 @@ module bzbz_core #(
     reg  [3:0]  alu_op_e;
     reg  [1:0]  a_sel_e, wb_sel_e;
     reg         b_imm_e, reg_we_e, mem_re_e, mem_we_e, branch_e, jal_e, jalr_e, muldiv_e;
-    reg         halt_e, csr_op_e, mret_e, illegal_e;
+    reg         halt_e, csr_op_e, mret_e, illegal_e, uses_rs1_e, uses_rs2_e;
     reg  [31:0] instr_e;
     wire [11:0] csr_e = instr_e[31:20];
 
+    wire [31:0] rs1_e_val, rs2_e_val;     // forwarded EX operands (driven in EX below)
     // EX/MEM1 registers, declared here because the load-use check below reads them
-    reg         valid_m, reg_we_m, mem_re_m, mem_we_m, halt_m, illegal_m;
+    reg         valid_m, reg_we_m, mem_re_m, mem_we_m, halt_m, illegal_m, xret_m;
     reg  [31:0] result_m, store_m;
     reg  [4:0]  rd_m;
     reg  [2:0]  funct3_m;
@@ -129,7 +141,7 @@ module bzbz_core #(
     always @(posedge clk) begin
         if (rst) begin
             valid_e <= 1'b0;
-        end else if (!stall_ex) begin
+        end else if (ce && !stall_ex) begin
             valid_e   <= valid_d && !flush && !stall_id && !stopping && !halted;
             pc_e      <= pc_d;
             imm_e     <= imm_d;
@@ -153,8 +165,15 @@ module bzbz_core #(
             halt_e    <= halt_d;
             illegal_e <= illegal_d;
             csr_op_e  <= csr_d;
+            uses_rs1_e <= uses_rs1_d;
+            uses_rs2_e <= uses_rs2_d;
             mret_e    <= mret_d;
             instr_e   <= instr_d;
+        end else if (ce) begin
+            // held in EX by the divider: keep the operands current, because the instructions they
+            // were forwarded from retire meanwhile and the forwarding paths go away
+            rs1_val_e <= rs1_e_val;
+            rs2_val_e <= rs2_e_val;
         end
     end
 
@@ -173,8 +192,8 @@ module bzbz_core #(
     wire fwd_a_w  = wb_we && rd_w != 5'd0 && rd_w == rs1_e;
     wire fwd_b_w  = wb_we && rd_w != 5'd0 && rd_w == rs2_e;
 
-    wire [31:0] rs1_e_val = fwd_a_m ? result_m : fwd_a_m2 ? result_m2 : fwd_a_w ? wb_data : rs1_val_e;
-    wire [31:0] rs2_e_val = fwd_b_m ? result_m : fwd_b_m2 ? result_m2 : fwd_b_w ? wb_data : rs2_val_e;
+    assign rs1_e_val = fwd_a_m ? result_m : fwd_a_m2 ? result_m2 : fwd_a_w ? wb_data : rs1_val_e;
+    assign rs2_e_val = fwd_b_m ? result_m : fwd_b_m2 ? result_m2 : fwd_b_w ? wb_data : rs2_val_e;
 
     wire [31:0] alu_a = (a_sel_e == `A_PC) ? pc_e : (a_sel_e == `A_ZERO) ? 32'd0 : rs1_e_val;
     wire [31:0] alu_b = b_imm_e ? imm_e : rs2_e_val;
@@ -186,7 +205,7 @@ module bzbz_core #(
     wire        muldiv_stall;
 
     bzbz_muldiv muldiv (
-        .clk(clk), .rst(rst), .valid(valid_e && muldiv_e), .op(funct3_e),
+        .clk(clk), .rst(rst), .ce(ce), .valid(valid_e && muldiv_e), .op(funct3_e),
         .a(rs1_e_val), .b(rs2_e_val), .result(muldiv_y), .stall(muldiv_stall)
     );
     assign stall_ex = muldiv_stall;
@@ -283,6 +302,8 @@ module bzbz_core #(
             m_scratch <= 32'd0;
             m_cause   <= 32'd0;
             m_tval    <= 32'd0;
+        end else if (!ce) begin
+            // the pipeline is waiting for the data bus: nothing in EX happens yet
         end else if (trap_e) begin
             m_epc   <= pc_e[31:2];
             m_cause <= irq_e ? (irq_ext ? 32'h8000_000B : 32'h8000_0007) : exc_cause;
@@ -314,8 +335,10 @@ module bzbz_core #(
     always @(posedge clk) begin
         if (rst) begin
             valid_m <= 1'b0;
-        end else begin
-            valid_m   <= valid_e && !stall_ex && !trap_e;
+        end else if (ce) begin
+            // an exception taken to the handler still travels to WB, with no effects, so it is
+            // reported as a retired trapping instruction; an interrupted instruction is dropped
+            valid_m   <= valid_e && !stall_ex && !irq_e;
             result_m  <= result_e;
             store_m   <= rs2_e_val;
             rd_m      <= rd_e;
@@ -323,15 +346,16 @@ module bzbz_core #(
             reg_we_m  <= reg_we_e && !exc_e;          // a stopping instruction has no effects
             mem_re_m  <= mem_re_e && !exc_e;
             mem_we_m  <= mem_we_e && !exc_e;
-            halt_m    <= halt_e;                     // only reaches WB when there is no handler
-            illegal_m <= exc_e && !halt_e;
+            halt_m    <= halt_e && !handler;
+            illegal_m <= exc_e && !halt_e && !handler;
+            xret_m    <= exc_e && handler;
         end
     end
 
     always @(posedge clk) begin
         if (rst)
             stopping <= 1'b0;
-        else if (stop_e && !stall_ex)
+        else if (ce && stop_e && !stall_ex)
             stopping <= 1'b1;
     end
 
@@ -346,20 +370,36 @@ module bzbz_core #(
         endcase
     end
 
+    // ---------------------------------------------------------------- data bus handshake
+    wire        mem_req_m = valid_m && (mem_re_m || mem_we_m);
+    reg         m2_wait;                       // MEM2 holds a taken request with no ack yet
+    reg  [31:0] rdata_hold;                    // an ack that came while the pipeline was held
+    wire        resp_wait = m2_wait && !dmem_ack;
+    assign dmem_stb   = mem_req_m && !resp_wait;
+    assign ce         = !resp_wait && !(mem_req_m && dmem_stall);
+    wire [31:0] m2_rdata = (m2_wait && dmem_ack) ? dmem_rdata : rdata_hold;
+
+    always @(posedge clk) begin
+        if (dmem_ack) rdata_hold <= dmem_rdata;
+        if (rst)            m2_wait <= 1'b0;
+        else if (ce)        m2_wait <= mem_req_m;   // with ce high, a request in MEM1 was taken
+        else if (dmem_ack)  m2_wait <= 1'b0;
+    end
+
     assign dmem_addr  = result_m;
     assign dmem_wdata = store_m << {byte_off, 3'b000};
-    assign dmem_wstrb = (valid_m && mem_we_m) ? strb : 4'b0000;
-    assign dmem_re    = valid_m && mem_re_m;
+    assign dmem_wstrb = (dmem_stb && mem_we_m) ? strb : 4'b0000;
+    assign dmem_re    = dmem_stb && mem_re_m;
 
     // ================================================================= MEM1/MEM2
-    reg         mem_re_m2, halt_m2, illegal_m2;
+    reg         mem_re_m2, halt_m2, illegal_m2, xret_m2;
     reg  [2:0]  funct3_m2;
     reg  [1:0]  off_m2;
 
     always @(posedge clk) begin
         if (rst) begin
             valid_m2 <= 1'b0;
-        end else begin
+        end else if (ce) begin
             valid_m2   <= valid_m;
             result_m2  <= result_m;
             rd_m2      <= rd_m;
@@ -369,11 +409,12 @@ module bzbz_core #(
             mem_re_m2  <= mem_re_m;
             halt_m2    <= halt_m;
             illegal_m2 <= illegal_m;
+            xret_m2    <= xret_m;
         end
     end
 
     // ================================================================= MEM2/WB
-    reg         valid_w, reg_we_w, mem_re_w, halt_w, illegal_w;
+    reg         valid_w, reg_we_w, mem_re_w, halt_w, illegal_w, xret_w;
     reg  [31:0] result_w, rdata_w;
     reg  [4:0]  rd_w_q;
     reg  [2:0]  funct3_w;
@@ -382,10 +423,10 @@ module bzbz_core #(
     always @(posedge clk) begin
         if (rst) begin
             valid_w <= 1'b0;
-        end else begin
+        end else if (ce) begin
             valid_w   <= valid_m2;
             result_w  <= result_m2;
-            rdata_w   <= dmem_rdata;    // raw RAM word: nothing but a register after the RAM
+            rdata_w   <= m2_rdata;      // raw bus word: nothing but a register after the slave
             rd_w_q    <= rd_m2;
             funct3_w  <= funct3_m2;
             off_w     <= off_m2;
@@ -393,6 +434,7 @@ module bzbz_core #(
             mem_re_w  <= mem_re_m2;
             halt_w    <= halt_m2;
             illegal_w <= illegal_m2;
+            xret_w    <= xret_m2;
         end
     end
 
@@ -422,13 +464,134 @@ module bzbz_core #(
         end else begin
             if (!halted)
                 cycles <= cycles + 64'd1;
-            if (valid_w) begin
-                instret <= instret + 64'd1;
+            if (ce && valid_w) begin
+                if (!xret_w) instret <= instret + 64'd1;   // a trapping instruction does not retire
                 if (halt_w || illegal_w) halted <= 1'b1;
                 if (illegal_w) trap <= 1'b1;
             end
         end
     end
+
+`ifdef RISCV_FORMAL
+    // ================================================================= RVFI (riscv-formal)
+    // EX-stage facts ride along the pipeline next to the instruction and come out at WB.
+    reg  intr_next;      // the next instruction to enter EX is the first of a trap handler
+    reg  intr_e;
+    always @(posedge clk) begin
+        if (rst)
+            intr_next <= 1'b0;
+        else if (ce && trap_e)
+            intr_next <= 1'b1;
+        else if (ce && !stall_ex && valid_d && !flush && !stall_id && !stopping && !halted)
+            intr_next <= 1'b0;
+        if (ce && !stall_ex) intr_e <= intr_next && !trap_e;
+    end
+
+    wire [31:0] pc_next_e = (exc_e && handler) ? {m_tvec, 2'b00} :
+                            mret_go            ? {m_epc, 2'b00}  :
+                            (jump_e && !bad_jump) ? jump_pc : pc_e + 32'd4;
+
+    reg [31:0] f_insn_m, f_pc_m, f_pcn_m, f_rs1v_m, f_rs2v_m;
+    reg [4:0]  f_rs1_m, f_rs2_m;
+    reg        f_intr_m;
+    reg [31:0] f_insn_m2, f_pc_m2, f_pcn_m2, f_rs1v_m2, f_rs2v_m2, f_maddr_m2, f_mwdata_m2;
+    reg [4:0]  f_rs1_m2, f_rs2_m2;
+    reg [3:0]  f_rmask_m2, f_wmask_m2;
+    reg        f_intr_m2;
+    reg [31:0] f_insn_w, f_pc_w, f_pcn_w, f_rs1v_w, f_rs2v_w, f_maddr_w, f_mwdata_w;
+    reg [4:0]  f_rs1_w, f_rs2_w;
+    reg [3:0]  f_rmask_w, f_wmask_w;
+    reg        f_intr_w;
+
+    wire [3:0] rmask_m = (valid_m && mem_re_m) ? strb : 4'd0;
+
+    always @(posedge clk) if (ce) begin
+        f_insn_m <= instr_e;    f_pc_m <= pc_e;     f_pcn_m <= pc_next_e;  f_intr_m <= intr_e;
+        f_rs1_m  <= uses_rs1_e ? rs1_e : 5'd0;      f_rs1v_m <= uses_rs1_e ? rs1_e_val : 32'd0;
+        f_rs2_m  <= uses_rs2_e ? rs2_e : 5'd0;      f_rs2v_m <= uses_rs2_e ? rs2_e_val : 32'd0;
+
+        f_insn_m2 <= f_insn_m;  f_pc_m2 <= f_pc_m;  f_pcn_m2 <= f_pcn_m;   f_intr_m2 <= f_intr_m;
+        f_rs1_m2  <= f_rs1_m;   f_rs1v_m2 <= f_rs1v_m;  f_rs2_m2 <= f_rs2_m;  f_rs2v_m2 <= f_rs2v_m;
+        f_maddr_m2 <= {dmem_addr[31:2], 2'b00};
+        f_rmask_m2 <= rmask_m;  f_wmask_m2 <= (valid_m && mem_we_m) ? strb : 4'd0;  f_mwdata_m2 <= dmem_wdata;
+
+        f_insn_w <= f_insn_m2;  f_pc_w <= f_pc_m2;  f_pcn_w <= f_pcn_m2;   f_intr_w <= f_intr_m2;
+        f_rs1_w  <= f_rs1_m2;   f_rs1v_w <= f_rs1v_m2;  f_rs2_w <= f_rs2_m2;  f_rs2v_w <= f_rs2v_m2;
+        f_maddr_w <= f_maddr_m2; f_rmask_w <= f_rmask_m2; f_wmask_w <= f_wmask_m2; f_mwdata_w <= f_mwdata_m2;
+    end
+
+    reg  q_valid;
+    reg  [63:0] q_order;
+    reg  [31:0] q_insn;
+    reg  q_trap;
+    reg  q_halt;
+    reg  q_intr;
+    reg  [1:0] q_mode;
+    reg  [1:0] q_ixl;
+    reg  [4:0] q_rs1_addr;
+    reg  [4:0] q_rs2_addr;
+    reg  [31:0] q_rs1_rdata;
+    reg  [31:0] q_rs2_rdata;
+    reg  [4:0] q_rd_addr;
+    reg  [31:0] q_rd_wdata;
+    reg  [31:0] q_pc_rdata;
+    reg  [31:0] q_pc_wdata;
+    reg  [31:0] q_mem_addr;
+    reg  [3:0] q_mem_rmask;
+    reg  [3:0] q_mem_wmask;
+    reg  [31:0] q_mem_rdata;
+    reg  [31:0] q_mem_wdata;
+    wire rd_valid = wb_we && rd_w != 5'd0;
+    always @(posedge clk) begin
+        if (rst) begin
+            q_valid <= 1'b0;
+            q_order <= 64'd0;
+        end else begin
+            q_valid <= ce && valid_w && !halted;
+            if (q_valid) q_order <= q_order + 64'd1;
+        end
+        q_insn      <= f_insn_w;
+        q_trap      <= xret_w || halt_w || illegal_w;
+        q_halt      <= halt_w || illegal_w;
+        q_intr      <= f_intr_w;
+        q_mode      <= 2'd3;
+        q_ixl       <= 2'd1;
+        q_rs1_addr  <= f_rs1_w;
+        q_rs2_addr  <= f_rs2_w;
+        q_rs1_rdata <= f_rs1v_w;
+        q_rs2_rdata <= f_rs2v_w;
+        q_rd_addr   <= rd_valid ? rd_w : 5'd0;
+        q_rd_wdata  <= rd_valid ? wb_data : 32'd0;
+        q_pc_rdata  <= f_pc_w;
+        q_pc_wdata  <= f_pcn_w;
+        q_mem_addr  <= f_maddr_w;
+        q_mem_rmask <= f_rmask_w;
+        q_mem_wmask <= f_wmask_w;
+        q_mem_rdata <= rdata_w;
+        q_mem_wdata <= f_mwdata_w;
+    end
+    assign rvfi_valid = q_valid;
+    assign rvfi_order = q_order;
+    assign rvfi_insn = q_insn;
+    assign rvfi_trap = q_trap;
+    assign rvfi_halt = q_halt;
+    assign rvfi_intr = q_intr;
+    assign rvfi_mode = q_mode;
+    assign rvfi_ixl = q_ixl;
+    assign rvfi_rs1_addr = q_rs1_addr;
+    assign rvfi_rs2_addr = q_rs2_addr;
+    assign rvfi_rs1_rdata = q_rs1_rdata;
+    assign rvfi_rs2_rdata = q_rs2_rdata;
+    assign rvfi_rd_addr = q_rd_addr;
+    assign rvfi_rd_wdata = q_rd_wdata;
+    assign rvfi_pc_rdata = q_pc_rdata;
+    assign rvfi_pc_wdata = q_pc_wdata;
+    assign rvfi_mem_addr = q_mem_addr;
+    assign rvfi_mem_rmask = q_mem_rmask;
+    assign rvfi_mem_wmask = q_mem_wmask;
+    assign rvfi_mem_rdata = q_mem_rdata;
+    assign rvfi_mem_wdata = q_mem_wdata;
+`endif
 endmodule
 
 `default_nettype wire

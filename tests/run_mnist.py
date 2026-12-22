@@ -25,7 +25,8 @@ def main():
     rtl = [str(p) for d in ("ip/bzbz", "ip/clanker") for p in sorted((ROOT / d).glob("*.v"))]
     subprocess.run(["iverilog", "-g2012", "-Wall", "-I", str(ROOT / "ip" / "bzbz"), "-s", "tb",
                     "-o", str(out / "tb.vvp"), str(ROOT / "sim" / "tb_hedwig.v"),
-                    str(ROOT / "rtl" / "hedwig_soc.v"), *rtl], check=True)
+                    str(ROOT / "rtl" / "hedwig_soc.v"), str(ROOT / "rtl" / "hedwig_sdram.v"),
+                    str(ROOT / "sim" / "sdram_model.v"), *rtl], check=True)
     log = out / "mnist.log"
     with open(log, "w") as f:  # relative paths: vvp on Windows wrote nothing with absolute ones here
         subprocess.run(["vvp", "-n", "build/tb.vvp", "+prog=build/mnist.hex", "+novcd", "+max=20000000"],

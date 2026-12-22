@@ -27,7 +27,8 @@ def main():
     rtl = [str(p) for d in ("ip/bzbz", "ip/clanker") for p in sorted((ROOT / d).glob("*.v"))]
     subprocess.run(["iverilog", "-g2012", "-Wall", "-I", str(ROOT / "ip" / "bzbz"), "-s", "tb",
                     "-o", str(build / "tb.vvp"), str(ROOT / "sim" / "tb_hedwig.v"),
-                    str(ROOT / "rtl" / "hedwig_soc.v"), *rtl], check=True)
+                    str(ROOT / "rtl" / "hedwig_soc.v"), str(ROOT / "rtl" / "hedwig_sdram.v"),
+                    str(ROOT / "sim" / "sdram_model.v"), *rtl], check=True)
     r = subprocess.run(["vvp", "-n", str(build / "tb.vvp"), f"+prog={ROOT / 'sw' / 'hedwig.hex'}", "+novcd"],
                        capture_output=True, text=True)
     print("\n".join(l for l in r.stdout.splitlines() if not l.startswith(("WARNING", "VCD info"))).strip())

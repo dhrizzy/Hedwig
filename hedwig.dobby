@@ -15,11 +15,13 @@
     "ip/clanker/clanker_skew.v",
     "ip/clanker/clanker_bank.v",
     "ip/clanker/clanker.v",
+    "rtl/hedwig_sdram.v",
     "rtl/hedwig_soc.v",
     "rtl/hedwig_top.v"
   ],
   "testbenches": [
-    "sim/tb_hedwig.v"
+    "sim/tb_hedwig.v",
+    "sim/sdram_model.v"
   ],
   "constraints": [
     "constraints/ulx3s.lpf"
